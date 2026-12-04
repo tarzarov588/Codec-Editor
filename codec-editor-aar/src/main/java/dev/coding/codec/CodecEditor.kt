@@ -6,16 +6,22 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.Editable
+import android.text.Spannable
 import android.text.TextWatcher
 import android.text.method.TextKeyListener
+import android.text.style.ForegroundColorSpan
 import android.util.AttributeSet
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ListView
+import android.widget.PopupWindow
 import java.util.ArrayDeque
+import java.util.concurrent.CompletableFuture
 
 /**
  * Codec-editor
@@ -25,8 +31,6 @@ import java.util.ArrayDeque
  * Version: 3.0.19.11-library
  * Namespace: dev.coding.codec
  * Organization: Corporação Abecáz
- *
- * Main editor component.
  */
 class CodecEditor @JvmOverloads constructor(
     context: Context,
@@ -59,11 +63,9 @@ class CodecEditor @JvmOverloads constructor(
     }
 
     private val density = resources.displayMetrics.density
-
     private val gutterWidth = (56 * density).toInt()
 
     private val editorInput: CodeInput
-
     private val lineNumberView: LineNumberView
 
     private val undoStack = ArrayDeque<String>()
@@ -73,6 +75,7 @@ class CodecEditor @JvmOverloads constructor(
 
     private var suppressHistory = false
     private var suppressAutoClose = false
+    private var suppressServices = false
 
     private var readOnly = false
     private var lineNumbersEnabled = true
@@ -80,6 +83,10 @@ class CodecEditor @JvmOverloads constructor(
     private var autoIndentEnabled = true
     private var autoClosingEnabled = true
     private var wordWrapEnabled = false
+
+    private var syntaxHighlightingEnabled = true
+    private var autocompleteEnabled = true
+    private var diagnosticsEnabled = true
 
     private var currentLanguage = LANGUAGE_PLAIN_TEXT
 
@@ -90,6 +97,17 @@ class CodecEditor @JvmOverloads constructor(
 
     private var editorFontSize = 14f
     private var editorTypeface = Typeface.MONOSPACE
+
+    private var completionPopup: PopupWindow? = null
+    private var currentCompletions =
+        emptyList<CodecServices.Completion>()
+
+    private var diagnosticResults =
+        emptyList<CodecServices.Diagnostic>()
+
+    private var lspClient: CodecServices.LspService.Client? = null
+    private var lspDocumentUri: String? = null
+    private var lspDocumentVersion = 1
 
     private val commentPrefixes = mutableMapOf(
         LANGUAGE_KOTLIN to "//",
@@ -208,6 +226,18 @@ class CodecEditor @JvmOverloads constructor(
                     editable: Editable?
                 ) {
                     lineNumberView.invalidate()
+
+                    if (!suppressServices) {
+                        if (syntaxHighlightingEnabled) {
+                            refreshSyntaxHighlighting()
+                        }
+
+                        synchronizeLanguageServer()
+
+                        if (autocompleteEnabled) {
+                            showAutocomplete()
+                        }
+                    }
                 }
             }
         )
@@ -242,9 +272,9 @@ class CodecEditor @JvmOverloads constructor(
         updateWordWrap()
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // INTERNAL EDITOR
-    // ---------------------------------------------------------
+    // =========================================================
 
     private inner class CodeInput(
         context: Context,
@@ -261,14 +291,11 @@ class CodecEditor @JvmOverloads constructor(
                 if (cursor >= 0) {
                     val line = textLayout.getLineForOffset(cursor)
 
-                    val top = textLayout.getLineTop(line).toFloat()
-                    val bottom = textLayout.getLineBottom(line).toFloat()
-
                     canvas.drawRect(
                         0f,
-                        top,
+                        textLayout.getLineTop(line).toFloat(),
                         width.toFloat(),
-                        bottom,
+                        textLayout.getLineBottom(line).toFloat(),
                         currentLinePaint
                     )
                 }
@@ -282,9 +309,7 @@ class CodecEditor @JvmOverloads constructor(
             event: KeyEvent?
         ): Boolean {
 
-            if (readOnly) {
-                return true
-            }
+            if (readOnly) return true
 
             if (
                 keyCode == KeyEvent.KEYCODE_ENTER &&
@@ -300,6 +325,10 @@ class CodecEditor @JvmOverloads constructor(
             ) {
                 insertText("    ")
                 return true
+            }
+
+            if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                hideAutocomplete()
             }
 
             return super.onKeyDown(keyCode, event)
@@ -345,9 +374,7 @@ class CodecEditor @JvmOverloads constructor(
 
             try {
                 val position = start + 1
-
                 this.text?.insert(position, closing)
-
                 setSelection(position)
             } finally {
                 suppressAutoClose = false
@@ -355,9 +382,9 @@ class CodecEditor @JvmOverloads constructor(
         }
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // LINE NUMBERS
-    // ---------------------------------------------------------
+    // =========================================================
 
     private inner class LineNumberView(
         context: Context
@@ -427,13 +454,12 @@ class CodecEditor @JvmOverloads constructor(
         }
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // HISTORY
-    // ---------------------------------------------------------
+    // =========================================================
 
     private fun recordHistory(previousText: String) {
         if (suppressHistory) return
-
         if (undoStack.peekLast() == previousText) return
 
         undoStack.addLast(previousText)
@@ -466,13 +492,16 @@ class CodecEditor @JvmOverloads constructor(
 
         lineNumberView.invalidate()
         editorInput.invalidate()
+
+        if (syntaxHighlightingEnabled) {
+            refreshSyntaxHighlighting()
+        }
     }
 
     fun undo(): Boolean {
         if (undoStack.size <= 1) return false
 
         val current = getEditorText()
-
         redoStack.addLast(current)
 
         undoStack.removeLast()
@@ -502,9 +531,9 @@ class CodecEditor @JvmOverloads constructor(
         undoStack.addLast(getEditorText())
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // DOCUMENT API
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun getEditorText(): String {
         return editorInput.text?.toString() ?: ""
@@ -529,7 +558,9 @@ class CodecEditor @JvmOverloads constructor(
         val newPosition = start + content.length
 
         editorInput.setSelection(
-            newPosition.coerceAtMost(editorInput.text?.length ?: 0)
+            newPosition.coerceAtMost(
+                editorInput.text?.length ?: 0
+            )
         )
     }
 
@@ -553,106 +584,358 @@ class CodecEditor @JvmOverloads constructor(
         return VERSION
     }
 
-    // ---------------------------------------------------------
-    // READ ONLY
-    // ---------------------------------------------------------
+    // =========================================================
+    // SYNTAX HIGHLIGHTING
+    // =========================================================
 
-    fun setReadOnly(enabled: Boolean) {
-        readOnly = enabled
+    fun setSyntaxHighlightingEnabled(enabled: Boolean) {
+        syntaxHighlightingEnabled = enabled
 
         if (enabled) {
-            editorInput.keyListener = null
-            editorInput.isCursorVisible = false
+            refreshSyntaxHighlighting()
         } else {
-            editorInput.keyListener = TextKeyListener.getInstance()
-            editorInput.isCursorVisible = true
+            clearSyntaxHighlighting()
+        }
+    }
+
+    fun isSyntaxHighlightingEnabled(): Boolean {
+        return syntaxHighlightingEnabled
+    }
+
+    fun refreshSyntaxHighlighting() {
+        if (!syntaxHighlightingEnabled) return
+
+        val editable = editorInput.text ?: return
+
+        val source = editable.toString()
+
+        val highlighted = CodecServices.SyntaxService.highlight(
+            source,
+            currentLanguage
+        )
+
+        val oldSpans = editable.getSpans(
+            0,
+            editable.length,
+            ForegroundColorSpan::class.java
+        )
+
+        oldSpans.forEach {
+            editable.removeSpan(it)
         }
 
-        editorInput.isFocusable = true
-        editorInput.isFocusableInTouchMode = true
+        val newSpans = highlighted.getSpans(
+            0,
+            highlighted.length,
+            ForegroundColorSpan::class.java
+        )
+
+        newSpans.forEach { span ->
+            val start = highlighted.getSpanStart(span)
+            val end = highlighted.getSpanEnd(span)
+
+            if (start >= 0 && end > start) {
+                editable.setSpan(
+                    ForegroundColorSpan(span.foregroundColor),
+                    start,
+                    end,
+                    Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+        }
+
+        editorInput.invalidate()
     }
 
-    fun isReadOnly(): Boolean {
-        return readOnly
+    private fun clearSyntaxHighlighting() {
+        val editable = editorInput.text ?: return
+
+        editable.getSpans(
+            0,
+            editable.length,
+            ForegroundColorSpan::class.java
+        ).forEach {
+            editable.removeSpan(it)
+        }
+
+        editorInput.invalidate()
     }
 
-    // ---------------------------------------------------------
-    // AUTO INDENTATION
-    // ---------------------------------------------------------
+    // =========================================================
+    // AUTOCOMPLETE
+    // =========================================================
 
-    private fun insertIndentedNewLine() {
+    fun setAutocompleteEnabled(enabled: Boolean) {
+        autocompleteEnabled = enabled
+
+        if (!enabled) {
+            hideAutocomplete()
+        }
+    }
+
+    fun isAutocompleteEnabled(): Boolean {
+        return autocompleteEnabled
+    }
+
+    fun getCompletions(): List<CodecServices.Completion> {
+        return CodecServices.AutocompleteService.getCompletions(
+            getEditorText(),
+            currentLanguage,
+            editorInput.selectionStart.coerceAtLeast(0)
+        )
+    }
+
+    private fun showAutocomplete() {
+        if (
+            !autocompleteEnabled ||
+            readOnly ||
+            !editorInput.hasFocus()
+        ) {
+            hideAutocomplete()
+            return
+        }
+
+        val cursor = editorInput.selectionStart
+
+        if (cursor <= 0) {
+            hideAutocomplete()
+            return
+        }
+
         val source = getEditorText()
+
+        if (cursor > source.length) return
+
+        val prefix = source
+            .substring(0, cursor)
+            .takeLastWhile {
+                it.isLetterOrDigit() || it == '_'
+            }
+
+        if (prefix.length < 2) {
+            hideAutocomplete()
+            return
+        }
+
+        val suggestions = getCompletions()
+
+        if (suggestions.isEmpty()) {
+            hideAutocomplete()
+            return
+        }
+
+        showCompletionPopup(suggestions)
+    }
+
+    private fun showCompletionPopup(
+        suggestions: List<CodecServices.Completion>
+    ) {
+        hideAutocomplete()
+
+        currentCompletions = suggestions
+
+        val listView = ListView(context)
+
+        listView.adapter = ArrayAdapter(
+            context,
+            android.R.layout.simple_list_item_1,
+            suggestions.map {
+                if (it.detail.isBlank()) {
+                    it.label
+                } else {
+                    "${it.label}    ${it.detail}"
+                }
+            }
+        )
+
+        val popup = PopupWindow(
+            listView,
+            (260 * density).toInt(),
+            (minOf(suggestions.size, 6) * 48 * density).toInt(),
+            true
+        )
+
+        popup.isOutsideTouchable = true
+        popup.isFocusable = false
+        popup.elevation = 8 * density
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            val completion = currentCompletions.getOrNull(position)
+
+            if (completion != null) {
+                insertCompletion(completion)
+            }
+
+            hideAutocomplete()
+        }
+
+        completionPopup = popup
+
+        editorInput.post {
+            if (
+                editorInput.isAttachedToWindow &&
+                editorInput.hasFocus()
+            ) {
+                try {
+                    popup.showAsDropDown(
+                        editorInput,
+                        (20 * density).toInt(),
+                        0
+                    )
+                } catch (_: Exception) {
+                    hideAutocomplete()
+                }
+            }
+        }
+    }
+
+    private fun insertCompletion(
+        completion: CodecServices.Completion
+    ) {
+        if (readOnly) return
 
         val cursor = editorInput.selectionStart.coerceAtLeast(0)
 
-        val lineStart = source.lastIndexOf('\n', cursor - 1) + 1
+        val source = getEditorText()
 
-        val currentLine = source.substring(lineStart, cursor)
-
-        val indentation = currentLine.takeWhile {
-            it == ' ' || it == '\t'
-        }
-
-        val trimmed = currentLine.trimEnd()
-
-        val extraIndent =
-            if (
-                trimmed.endsWith("{") ||
-                trimmed.endsWith("[") ||
-                trimmed.endsWith("(") ||
-                trimmed.endsWith(":")
-            ) {
-                "    "
-            } else {
-                ""
+        val prefix = source
+            .substring(0, cursor)
+            .takeLastWhile {
+                it.isLetterOrDigit() || it == '_'
             }
 
-        insertText("\n$indentation$extraIndent")
+        val start = cursor - prefix.length
+
+        editorInput.text?.replace(
+            start,
+            cursor,
+            completion.insertText
+        )
+
+        editorInput.setSelection(
+            start + completion.insertText.length
+        )
     }
 
-    fun setAutoIndentEnabled(enabled: Boolean) {
-        autoIndentEnabled = enabled
+    fun hideAutocomplete() {
+        completionPopup?.dismiss()
+        completionPopup = null
+        currentCompletions = emptyList()
     }
 
-    fun isAutoIndentEnabled(): Boolean {
-        return autoIndentEnabled
+    // =========================================================
+    // DIAGNOSTICS
+    // =========================================================
+
+    fun setDiagnosticsEnabled(enabled: Boolean) {
+        diagnosticsEnabled = enabled
+
+        if (!enabled) {
+            diagnosticResults = emptyList()
+        }
     }
 
-    // ---------------------------------------------------------
-    // AUTOMATIC CLOSING
-    // ---------------------------------------------------------
-
-    fun setAutoClosingEnabled(enabled: Boolean) {
-        autoClosingEnabled = enabled
+    fun isDiagnosticsEnabled(): Boolean {
+        return diagnosticsEnabled
     }
 
-    fun isAutoClosingEnabled(): Boolean {
-        return autoClosingEnabled
+    fun analyzeCode(): List<CodecServices.Diagnostic> {
+        if (!diagnosticsEnabled) {
+            diagnosticResults = emptyList()
+            return emptyList()
+        }
+
+        diagnosticResults =
+            CodecServices.DiagnosticService.analyze(
+                getEditorText()
+            ) + CodecServices.DiagnosticService.validateBrackets(
+                getEditorText()
+            )
+
+        return diagnosticResults
     }
 
-    // ---------------------------------------------------------
+    fun getDiagnostics(): List<CodecServices.Diagnostic> {
+        return diagnosticResults
+    }
+
+    // =========================================================
+    // FORMATTING
+    // =========================================================
+
+    fun formatCode(): String {
+        if (readOnly) return getEditorText()
+
+        val formatted = CodecServices.FormattingService.format(
+            getEditorText(),
+            currentLanguage
+        )
+
+        setEditorText(formatted)
+
+        return formatted
+    }
+
+    fun normalizeLineEndings(
+        lineEnding: String = "\n"
+    ) {
+        if (readOnly) return
+
+        setEditorText(
+            CodecServices.FormattingService.normalizeLineEndings(
+                getEditorText(),
+                lineEnding
+            )
+        )
+    }
+
+    fun removeTrailingWhitespace() {
+        if (readOnly) return
+
+        setEditorText(
+            CodecServices.FormattingService.removeTrailingWhitespace(
+                getEditorText()
+            )
+        )
+    }
+
+    // =========================================================
     // LANGUAGE
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun setLanguage(language: String) {
         currentLanguage = language.lowercase()
+
+        commentPrefixes[currentLanguage]?.let {
+            // Keep the registered comment prefix.
+        }
+
+        refreshSyntaxHighlighting()
     }
 
     fun getLanguage(): String {
         return currentLanguage
     }
 
+    fun detectLanguageFromFileName(
+        fileName: String
+    ): Boolean {
+        val definition =
+            CodecServices.LanguageService.detectFromFileName(
+                fileName
+            ) ?: return false
+
+        setLanguage(definition.id)
+
+        return true
+    }
+
     fun registerCommentPrefix(
         language: String,
         prefix: String
     ) {
-        require(language.isNotBlank()) {
-            "Language cannot be empty."
-        }
-
-        require(prefix.isNotEmpty()) {
-            "Comment prefix cannot be empty."
-        }
+        require(language.isNotBlank())
+        require(prefix.isNotEmpty())
 
         commentPrefixes[language.lowercase()] = prefix
     }
@@ -661,21 +944,187 @@ class CodecEditor @JvmOverloads constructor(
         return commentPrefixes[language.lowercase()]
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
+    // LANGUAGE SERVER PROTOCOL
+    // =========================================================
+
+    /**
+     * Connects a manually created LSP client to this editor.
+     *
+     * The caller is responsible for creating the server process
+     * and providing its input/output streams.
+     */
+    fun attachLanguageServer(
+        client: CodecServices.LspService.Client,
+        documentUri: String
+    ) {
+        detachLanguageServer()
+
+        lspClient = client
+        lspDocumentUri = documentUri
+        lspDocumentVersion = 1
+
+        client.didOpen(
+            uri = documentUri,
+            languageId = currentLanguage,
+            text = getEditorText(),
+            version = lspDocumentVersion
+        )
+    }
+
+    fun detachLanguageServer() {
+        lspClient?.let {
+            try {
+                it.close()
+            } catch (_: Exception) {
+                // Ignore transport shutdown errors.
+            }
+        }
+
+        lspClient = null
+        lspDocumentUri = null
+    }
+
+    private fun synchronizeLanguageServer() {
+        val client = lspClient ?: return
+        val uri = lspDocumentUri ?: return
+
+        lspDocumentVersion++
+
+        try {
+            client.didChange(
+                uri = uri,
+                version = lspDocumentVersion,
+                text = getEditorText()
+            )
+        } catch (_: Exception) {
+            // The host application can reconnect the server.
+        }
+    }
+
+    fun requestLspInitialize(
+        rootUri: String? = null
+    ): CompletableFuture<org.json.JSONObject>? {
+        return lspClient?.initialize(rootUri)
+    }
+
+    fun requestLspCompletion(): CompletableFuture<org.json.JSONObject>? {
+        val client = lspClient ?: return null
+        val uri = lspDocumentUri ?: return null
+
+        val line = getCurrentLine() - 1
+        val column = getCurrentColumn() - 1
+
+        return client.completion(
+            uri,
+            line,
+            column
+        )
+    }
+
+    fun requestLspHover(): CompletableFuture<org.json.JSONObject>? {
+        val client = lspClient ?: return null
+        val uri = lspDocumentUri ?: return null
+
+        return client.hover(
+            uri,
+            getCurrentLine() - 1,
+            getCurrentColumn() - 1
+        )
+    }
+
+    fun requestLspShutdown(): CompletableFuture<org.json.JSONObject>? {
+        return lspClient?.shutdown()
+    }
+
+    fun isLanguageServerConnected(): Boolean {
+        return lspClient != null
+    }
+
+    // =========================================================
+    // FILE SERVICE
+    // =========================================================
+
+    fun openDocument(
+        uri: android.net.Uri
+    ): CompletableFuture<CodecServices.FileService.Document> {
+
+        return CodecServices.FileService.readAsync(
+            context,
+            uri
+        ).thenApply { document ->
+            post {
+                setEditorText(document.content)
+            }
+
+            document
+        }
+    }
+
+    fun saveDocument(
+        uri: android.net.Uri
+    ): CompletableFuture<Unit> {
+
+        return CodecServices.FileService.writeAsync(
+            context,
+            uri,
+            getEditorText()
+        )
+    }
+
+    // =========================================================
+    // RECOVERY SERVICE
+    // =========================================================
+
+    fun saveRecovery(documentId: String) {
+        CodecServices.RecoveryService.save(
+            context,
+            documentId,
+            getEditorText()
+        )
+    }
+
+    fun restoreRecovery(
+        documentId: String
+    ): Boolean {
+        val recovered =
+            CodecServices.RecoveryService.restore(
+                context,
+                documentId
+            ) ?: return false
+
+        setEditorText(recovered)
+
+        return true
+    }
+
+    fun deleteRecovery(documentId: String) {
+        CodecServices.RecoveryService.delete(
+            context,
+            documentId
+        )
+    }
+
+    // =========================================================
     // COMMENTS
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun toggleLineComment(): Boolean {
         if (readOnly) return false
 
-        val prefix = commentPrefixes[currentLanguage] ?: return false
+        val prefix = commentPrefixes[currentLanguage]
+            ?: return false
 
         val source = getEditorText()
 
-        val selectionStart = editorInput.selectionStart.coerceAtLeast(0)
-        val selectionEnd = editorInput.selectionEnd.coerceAtLeast(selectionStart)
+        val selectionStart =
+            editorInput.selectionStart.coerceAtLeast(0)
 
-        val start = source.lastIndexOf('\n', selectionStart - 1) + 1
+        val selectionEnd =
+            editorInput.selectionEnd.coerceAtLeast(selectionStart)
+
+        val start =
+            source.lastIndexOf('\n', selectionStart - 1) + 1
 
         val endIndex = source.indexOf('\n', selectionEnd)
 
@@ -690,38 +1139,45 @@ class CodecEditor @JvmOverloads constructor(
 
         val allCommented = selectedLines
             .filter { it.isNotBlank() }
-            .all { it.trimStart().startsWith(prefix) }
+            .all {
+                it.trimStart().startsWith(prefix)
+            }
 
         val replacement = selectedLines.map { line ->
             if (line.isBlank()) {
                 line
             } else if (allCommented) {
-                val leadingSpaces = line.takeWhile {
+                val indentation = line.takeWhile {
                     it == ' ' || it == '\t'
                 }
 
-                val remaining = line.substring(leadingSpaces.length)
-
-                leadingSpaces + remaining
+                indentation + line
+                    .substring(indentation.length)
                     .removePrefix(prefix)
                     .removePrefix(" ")
             } else {
-                val leadingSpaces = line.takeWhile {
+                val indentation = line.takeWhile {
                     it == ' ' || it == '\t'
                 }
 
-                leadingSpaces + prefix + " " +
-                    line.substring(leadingSpaces.length)
+                indentation + prefix + " " +
+                    line.substring(indentation.length)
             }
         }.joinToString("\n")
 
         val originalCursor = selectionStart
 
-        editorInput.text?.replace(start, end, replacement)
+        editorInput.text?.replace(
+            start,
+            end,
+            replacement
+        )
 
         editorInput.setSelection(
-            (originalCursor + replacement.length -
-                (end - start)).coerceIn(
+            (
+                originalCursor + replacement.length -
+                    (end - start)
+                ).coerceIn(
                 0,
                 editorInput.text?.length ?: 0
             )
@@ -730,28 +1186,23 @@ class CodecEditor @JvmOverloads constructor(
         return true
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // SEARCH
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun findAll(
         query: String,
         ignoreCase: Boolean = true
     ): List<Int> {
-        if (query.isEmpty()) return emptyList()
-
-        val options = if (ignoreCase) {
-            setOf(RegexOption.IGNORE_CASE)
-        } else {
-            emptySet()
-        }
-
-        return Regex(
-            Regex.escape(query),
-            options
-        ).findAll(getEditorText())
-            .map { it.range.first }
-            .toList()
+        return CodecServices.SearchService
+            .findAll(
+                getEditorText(),
+                query,
+                ignoreCase
+            )
+            .map {
+                it.range.start
+            }
     }
 
     fun findNext(
@@ -762,7 +1213,8 @@ class CodecEditor @JvmOverloads constructor(
 
         val source = getEditorText()
 
-        val cursor = editorInput.selectionEnd.coerceAtLeast(0)
+        val cursor =
+            editorInput.selectionEnd.coerceAtLeast(0)
 
         var index = source.indexOf(
             query,
@@ -780,6 +1232,7 @@ class CodecEditor @JvmOverloads constructor(
 
         if (index >= 0) {
             editorInput.requestFocus()
+
             editorInput.setSelection(
                 index,
                 index + query.length
@@ -787,6 +1240,17 @@ class CodecEditor @JvmOverloads constructor(
         }
 
         return index
+    }
+
+    fun findRegex(
+        pattern: String,
+        ignoreCase: Boolean = false
+    ): List<CodecServices.SearchResult> {
+        return CodecServices.SearchService.findRegex(
+            getEditorText(),
+            pattern,
+            ignoreCase
+        )
     }
 
     fun replaceCurrent(
@@ -799,9 +1263,15 @@ class CodecEditor @JvmOverloads constructor(
 
         if (start < 0 || end <= start) return false
 
-        editorInput.text?.replace(start, end, replacement)
+        editorInput.text?.replace(
+            start,
+            end,
+            replacement
+        )
 
-        editorInput.setSelection(start + replacement.length)
+        editorInput.setSelection(
+            start + replacement.length
+        )
 
         return true
     }
@@ -813,35 +1283,31 @@ class CodecEditor @JvmOverloads constructor(
     ): Int {
         if (readOnly || search.isEmpty()) return 0
 
-        val options = if (ignoreCase) {
-            setOf(RegexOption.IGNORE_CASE)
-        } else {
-            emptySet()
-        }
-
-        val regex = Regex(
-            Regex.escape(search),
-            options
-        )
-
         val source = getEditorText()
 
-        val count = regex.findAll(source).count()
+        val matches = CodecServices.SearchService.findAll(
+            source,
+            search,
+            ignoreCase
+        )
 
-        if (count > 0) {
-            setEditorText(
-                regex.replace(source) {
-                    replacement
-                }
+        if (matches.isNotEmpty()) {
+            val result = CodecServices.SearchService.replaceAll(
+                source,
+                search,
+                replacement,
+                ignoreCase
             )
+
+            setEditorText(result)
         }
 
-        return count
+        return matches.size
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // SELECTION
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun selectAllCode() {
         editorInput.selectAll()
@@ -868,16 +1334,17 @@ class CodecEditor @JvmOverloads constructor(
         return editorInput.selectionStart
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // LINE INFORMATION
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun getLineCountValue(): Int {
         return editorInput.lineCount
     }
 
     fun getCurrentLine(): Int {
-        val cursor = editorInput.selectionStart.coerceAtLeast(0)
+        val cursor =
+            editorInput.selectionStart.coerceAtLeast(0)
 
         return getEditorText()
             .take(cursor)
@@ -885,11 +1352,13 @@ class CodecEditor @JvmOverloads constructor(
     }
 
     fun getCurrentColumn(): Int {
-        val cursor = editorInput.selectionStart.coerceAtLeast(0)
+        val cursor =
+            editorInput.selectionStart.coerceAtLeast(0)
 
         val source = getEditorText()
 
-        val lineStart = source.lastIndexOf('\n', cursor - 1) + 1
+        val lineStart =
+            source.lastIndexOf('\n', cursor - 1) + 1
 
         return cursor - lineStart + 1
     }
@@ -932,9 +1401,92 @@ class CodecEditor @JvmOverloads constructor(
         return true
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
+    // AUTO INDENTATION
+    // =========================================================
+
+    private fun insertIndentedNewLine() {
+        val source = getEditorText()
+
+        val cursor =
+            editorInput.selectionStart.coerceAtLeast(0)
+
+        val lineStart =
+            source.lastIndexOf('\n', cursor - 1) + 1
+
+        val currentLine =
+            source.substring(lineStart, cursor)
+
+        val indentation = currentLine.takeWhile {
+            it == ' ' || it == '\t'
+        }
+
+        val trimmed = currentLine.trimEnd()
+
+        val extraIndent =
+            if (
+                trimmed.endsWith("{") ||
+                trimmed.endsWith("[") ||
+                trimmed.endsWith("(") ||
+                trimmed.endsWith(":")
+            ) {
+                "    "
+            } else {
+                ""
+            }
+
+        insertText("\n$indentation$extraIndent")
+    }
+
+    fun setAutoIndentEnabled(enabled: Boolean) {
+        autoIndentEnabled = enabled
+    }
+
+    fun isAutoIndentEnabled(): Boolean {
+        return autoIndentEnabled
+    }
+
+    // =========================================================
+    // AUTOMATIC CLOSING
+    // =========================================================
+
+    fun setAutoClosingEnabled(enabled: Boolean) {
+        autoClosingEnabled = enabled
+    }
+
+    fun isAutoClosingEnabled(): Boolean {
+        return autoClosingEnabled
+    }
+
+    // =========================================================
+    // READ ONLY
+    // =========================================================
+
+    fun setReadOnly(enabled: Boolean) {
+        readOnly = enabled
+
+        if (enabled) {
+            hideAutocomplete()
+            editorInput.keyListener = null
+            editorInput.isCursorVisible = false
+        } else {
+            editorInput.keyListener =
+                TextKeyListener.getInstance()
+
+            editorInput.isCursorVisible = true
+        }
+
+        editorInput.isFocusable = true
+        editorInput.isFocusableInTouchMode = true
+    }
+
+    fun isReadOnly(): Boolean {
+        return readOnly
+    }
+
+    // =========================================================
     // LINE NUMBERS
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun setLineNumbersEnabled(enabled: Boolean) {
         lineNumbersEnabled = enabled
@@ -949,9 +1501,9 @@ class CodecEditor @JvmOverloads constructor(
         return lineNumbersEnabled
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // CURRENT LINE
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun setCurrentLineHighlightEnabled(enabled: Boolean) {
         currentLineHighlightEnabled = enabled
@@ -962,9 +1514,9 @@ class CodecEditor @JvmOverloads constructor(
         return currentLineHighlightEnabled
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // WORD WRAP
-    // ---------------------------------------------------------
+    // =========================================================
 
     private fun updateWordWrap() {
         editorInput.setHorizontallyScrolling(!wordWrapEnabled)
@@ -979,9 +1531,9 @@ class CodecEditor @JvmOverloads constructor(
         return wordWrapEnabled
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // FONT
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun setEditorFontSize(sizeSp: Float) {
         require(sizeSp in 6f..72f) {
@@ -1007,9 +1559,9 @@ class CodecEditor @JvmOverloads constructor(
         return editorTypeface
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // THEME
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun setEditorTheme(
         background: Int,
@@ -1026,7 +1578,19 @@ class CodecEditor @JvmOverloads constructor(
         gutterPaint.color = gutter
         lineNumberView.invalidate()
 
+        refreshSyntaxHighlighting()
         invalidate()
+    }
+
+    fun setSyntaxTheme(
+        theme: CodecServices.SyntaxService.Theme
+    ) {
+        CodecServices.SyntaxService.setTheme(
+            currentLanguage,
+            theme
+        )
+
+        refreshSyntaxHighlighting()
     }
 
     fun setCurrentLineColor(color: Int) {
@@ -1043,9 +1607,9 @@ class CodecEditor @JvmOverloads constructor(
         return editorForeground
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // SCROLLING
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun scrollToLine(lineNumber: Int): Boolean {
         return goToLine(lineNumber)
@@ -1063,9 +1627,9 @@ class CodecEditor @JvmOverloads constructor(
         lineNumberView.invalidate()
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // INPUT ACCESS
-    // ---------------------------------------------------------
+    // =========================================================
 
     fun requestEditorFocus(): Boolean {
         return editorInput.requestFocus()
@@ -1079,11 +1643,12 @@ class CodecEditor @JvmOverloads constructor(
         editorInput.isEnabled = enabled
     }
 
-    // ---------------------------------------------------------
+    // =========================================================
     // CLEANUP
-    // ---------------------------------------------------------
+    // =========================================================
 
     override fun onDetachedFromWindow() {
+        hideAutocomplete()
         super.onDetachedFromWindow()
     }
 }
